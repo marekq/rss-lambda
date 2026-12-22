@@ -126,7 +126,7 @@ Resources:
     UpdateReplacePolicy: Retain
     Properties:
       LayerName: rsslayer
-      Description: Python 3.14 dependencies for feedparser
+      Description: Python 3.14 dependencies for BeautifulSoup4, readability-lxml, feedparser, and requests
       ContentUri: lambda-layer/
       CompatibleRuntimes:
         - python3.14
@@ -417,13 +417,7 @@ Resources:
           "nextToken": $util.toJson($util.defaultIfNull($ctx.args.nextToken, null))
         }
       ResponseMappingTemplate: |
-        #if($ctx.error)
-          $util.error($ctx.error.message, $ctx.error.type)
-        #end
-        #foreach($item in $ctx.result.items)
-          $util.qr($item.put("description", $util.defaultIfNull($item.preview, "")))
-        #end
-        $util.toJson($ctx.result)
+        $util.toJson($context.result)
       ApiId: !GetAtt 'GraphQLApi.ApiId'
       FieldName: QueryDdbByBlogsourceAndTimest
 
@@ -445,11 +439,11 @@ Resources:
           "query" : {
             "expression" : "visible = :visible and timest > :timest",
             "expressionValues" : {
-              ":visible" : $util.dynamodb.toDynamoDBJson($context.arguments.visible),
-              ":timest" : $util.dynamodb.toDynamoDBJson($context.arguments.timest)
+              ":visible" : { "S" : "$context.arguments.visible" },
+              ":timest" : { "N": $context.arguments.timest }
             }
           },
-          "nextToken": $util.toJson($util.defaultIfNull($context.args.nextToken, null))
+          "nextToken": #if( $context.args.nextToken ) "$context.args.nextToken" #else null #end
         }
       ResponseMappingTemplate: |
         $util.toJson($context.result)
@@ -470,7 +464,7 @@ Resources:
           "query" : {
             "expression" : "guid = :guid",
             "expressionValues" : {
-              ":guid" : $util.dynamodb.toDynamoDBJson($context.arguments.guid)
+              ":guid" : {"S": "$context.arguments.guid"}
             }
           }
         }
@@ -495,7 +489,7 @@ Resources:
           "query" : {
             "expression" : "blogsource = :bs and timest = :ts",
             "expressionValues" : {
-              ":bs" : $util.dynamodb.toDynamoDBJson($context.arguments.blogsource),
+              ":bs" : { "S" : "$context.arguments.blogsource" },
               ":ts" : { "N" : 0 }
             }
           }
