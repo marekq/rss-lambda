@@ -1,17 +1,21 @@
-from provider_feed import add_provider, preview_text
 #!/usr/bin/python
 # @marekq
 # www.marek.rocks
 
 import botocore, boto3, feedparser
+import gzip
 import hashlib
-import json, os, re
+import json, os
 import calendar
 import time
+import urllib.error
+import urllib.request
 
 from boto3.dynamodb.types import TypeSerializer
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+
+from provider_feed import add_provider, preview_text
 
 # Establish service clients once per Lambda execution environment.
 ddb = boto3.resource('dynamodb', region_name = os.environ['dynamo_region'], config = botocore.client.Config(max_pool_connections = 50)).Table(os.environ['dynamo_table'])
@@ -35,9 +39,67 @@ DYNAMODB_KEY_TYPES = {
 DYNAMODB_ITEM_SIZE_WARNING = 350 * 1024
 
 
-# get the RSS feed through feedparser
+RSS_FETCH_TIMEOUT_SECONDS = 30
+RSS_FETCH_MAX_ATTEMPTS = 3
+RSS_TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
+
+
+# get the RSS feed through feedparser with bounded timeouts and transient retries
 def get_rss(url):
-	return feedparser.parse(url)
+	headers = {'User-Agent': feedparser.USER_AGENT}
+	last_error = None
+	for attempt in range(1, RSS_FETCH_MAX_ATTEMPTS + 1):
+		request = urllib.request.Request(url, headers=headers)
+		try:
+			with urllib.request.urlopen(request, timeout=RSS_FETCH_TIMEOUT_SECONDS) as response:
+				body = response.read()
+				status = getattr(response, 'status', 200)
+				response_headers = {k.lower(): v for k, v in response.headers.items()}
+			if response_headers.get('content-encoding', '').lower() == 'gzip':
+				body = gzip.decompress(body)
+			parsed = feedparser.parse(body, response_headers=response_headers)
+			parsed['status'] = status
+			return parsed
+		except urllib.error.HTTPError as error:
+			last_error = error
+			if error.code not in RSS_TRANSIENT_HTTP_STATUSES or attempt == RSS_FETCH_MAX_ATTEMPTS:
+				raise RuntimeError(f'RSS fetch failed for {url}: HTTP {error.code}') from error
+		except (urllib.error.URLError, TimeoutError, OSError) as error:
+			last_error = error
+			if attempt == RSS_FETCH_MAX_ATTEMPTS:
+				raise RuntimeError(f'RSS fetch failed for {url}: {error}') from error
+		time.sleep(min(2 ** (attempt - 1), 4))
+	raise RuntimeError(f'RSS fetch failed for {url}: {last_error}')
+
+
+def _parse_published(entry):
+	for field in ('published_parsed', 'updated_parsed', 'created_parsed'):
+		value = entry.get(field)
+		if not value:
+			continue
+		try:
+			timest_post = int(calendar.timegm(value))
+			datestr_post = time.strftime('%d-%m-%Y %H:%M', value)
+		except (TypeError, ValueError, OverflowError):
+			continue
+		if timest_post > 0:
+			return timest_post, datestr_post
+	return None, None
+
+
+def _clean_single_line(value):
+	return ' '.join(_text(value).split())
+
+
+def _log_skipped_entry(blogsource, reason, guid='', link='', title=''):
+	print('skipped_invalid_entry ' + json.dumps({
+		'event': 'skipped_invalid_entry',
+		'blogsource': blogsource,
+		'reason': reason,
+		'guid': _guid_label(guid),
+		'link': _guid_label(link),
+		'title': _clean_single_line(title)[:120],
+	}, sort_keys=True, ensure_ascii=True))
 
 
 def _item_size_bytes(serialized_item):
@@ -270,13 +332,17 @@ def refresh_counter(blogsource):
 
 # send an email out whenever a new blogpost was found - this feature is optional
 def send_email(recpt, title, blogsource, author, description, link, datestr_post):
+	clean_title = _clean_single_line(title)
+	clean_blogsource = _clean_single_line(blogsource)
 	# RSS preview only: extracted page HTML can contain megabytes of embedded
 	# assets. Bound every component and send UTF-8 text, never page markup.
 	mailmsg = (
-		str(title)[:300] + '\n\nPosted by ' + str(author)[:200]
-		+ ' in ' + str(blogsource)[:100] + ' on ' + str(datestr_post)[:100]
+		clean_title[:300] + '\n\nPosted by ' + _clean_single_line(author)[:200]
+		+ ' in ' + clean_blogsource[:100] + ' on ' + _clean_single_line(datestr_post)[:100]
 		+ '\n\n' + preview_text(description) + '\n\nRead article: ' + str(link)[:4096]
 	)
+
+	subject = (clean_blogsource.upper() + ' - ' + clean_title)[:150]
 
 	# send the email using SES
 	r = ses.send_email(
@@ -284,7 +350,7 @@ def send_email(recpt, title, blogsource, author, description, link, datestr_post
 		Destination = {'ToAddresses': [recpt]},
 		Message = {
 			'Subject': {
-				'Data': (blogsource.upper() + ' - ' + title)[:150],
+				'Data': subject,
 				'Charset': 'UTF-8'
 			},
 			'Body': {
@@ -296,7 +362,7 @@ def send_email(recpt, title, blogsource, author, description, link, datestr_post
 		}
 	)
 	
-	print('sent email with subject ' + blogsource.upper() + ' - ' + title + ' to ' + recpt)
+	print('sent email with subject ' + subject + ' to ' + recpt)
 
 
 # main function to kick off collection of an rss feed
@@ -317,7 +383,7 @@ def existing_articles(blogsource):
 
 def get_feed(url, blogsource):
 	guids, links = existing_articles(blogsource)
-	stats = {'found': 0, 'inserted': 0, 'duplicates': 0, 'outside_window': 0, 'emails_sent': 0, 'email_failures': 0}
+	stats = {'found': 0, 'inserted': 0, 'duplicates': 0, 'outside_window': 0, 'skipped': 0, 'emails_sent': 0, 'email_failures': 0}
 
 
 	# create a variable about blog update and list to store new blogs
@@ -326,17 +392,28 @@ def get_feed(url, blogsource):
 
 	# get the rss feed
 	rssfeed = get_rss(url)
+	status = rssfeed.get('status')
+	if status is not None and int(status) >= 400:
+		raise RuntimeError(f'RSS feed returned HTTP {status}: {url}')
 
-	stats['found'] = len(rssfeed['entries'])
+	entries = rssfeed.get('entries') or []
+	bozo_exc = rssfeed.get('bozo_exception')
+	if rssfeed.get('bozo') and not entries and not isinstance(bozo_exc, feedparser.CharacterEncodingOverride):
+		raise RuntimeError(f'RSS feed parse failed for {url}: {bozo_exc}')
+
+	stats['found'] = len(entries)
 
 	# check all the retrieved articles for published dates
-	for x in rssfeed['entries']:
+	for x in entries:
 
 		# retrieve post guid
-		link = str(x.get('link', ''))
-		guid = str(x.get('guid') or x.get('id') or link)
+		link = _text(x.get('link', '')).strip()
+		guid = _text(x.get('guid') or x.get('id') or link).strip()
+		raw_title = _text(x.get('title', ''))
 		if not guid:
-			raise ValueError('RSS entry has neither GUID nor link')
+			stats['skipped'] += 1
+			_log_skipped_entry(blogsource, 'missing_guid_and_link', title=raw_title)
+			continue
 		if guid in guids or (link and link in links):
 			stats['duplicates'] += 1
 			continue
@@ -345,28 +422,34 @@ def get_feed(url, blogsource):
 			ConsistentRead=True, Select='COUNT', Limit=1)['Count']:
 			stats['duplicates'] += 1
 			continue
-		published = x.get('published_parsed') or x.get('updated_parsed')
-		if not published:
-			raise ValueError('RSS entry has no publication date: ' + _guid_label(guid))
-		timest_post = calendar.timegm(published)
+		timest_post, datestr_post = _parse_published(x)
+		if timest_post is None:
+			stats['skipped'] += 1
+			_log_skipped_entry(blogsource, 'missing_publication_date', guid=guid, link=link, title=raw_title)
+			continue
 		timest_now = int(time.time())
-
-		datestr_post = time.strftime('%d-%m-%Y %H:%M', published)
 
 		if timest_now < (timest_post + (86400 * days_to_retrieve)):
 
-			link = str(x['link'])
-			title = str(x['title']).replace('"', "'")
-			author = str(x.get('author', 'blank'))
+			title = _clean_single_line(raw_title or guid).replace('"', "'")
+			author = _clean_single_line(x.get('author') or 'blank') or 'blank'
 			
-			print('retrieving '+str(title)+' in '+str(blogsource)+' using url '+str(link)+'\n')
+			print('retrieving ' + title + ' in ' + str(blogsource) + ' using url ' + link + '\n')
 			tags = ''
 
-			description = re.sub(r'<[^>]+>', '', str(x.get('description', x.get('summary', '')))).strip('&nbsp;').replace('"', "'").strip('\n')
+			raw_description = x.get('description') or x.get('summary')
+			if not raw_description and x.get('content'):
+				first_content = x['content'][0]
+				if isinstance(first_content, dict):
+					raw_description = first_content.get('value')
+			description = preview_text(_text(raw_description or ''))
 
-			category = 'none'
-			if 'tags' in x:
-				category = ', '.join(str(tag['term']) for tag in x['tags'])
+			terms = [
+				str(tag.get('term', '')).strip()
+				for tag in (x.get('tags') or [])
+				if isinstance(tag, dict) and tag.get('term')
+			]
+			category = ', '.join(terms) if terms else 'none'
 
 			inserted = put_dynamo(timest_post, title, description, link, blogsource, author, guid, tags, category, datestr_post)
 			if inserted:
@@ -391,6 +474,9 @@ def get_feed(url, blogsource):
 		else:
 			stats['outside_window'] += 1
 
+	if stats['found'] > 0 and stats['skipped'] == stats['found']:
+		raise ValueError(f'All {stats["found"]} RSS entries in {blogsource} were invalid')
+
 	# Counters are derived data. Refreshing them after the feed finishes avoids
 	# allowing a malformed legacy counter to abort an otherwise valid article write.
 	try:
@@ -401,23 +487,37 @@ def get_feed(url, blogsource):
 	return blogupdate, stats
 
 
+def _safe_timest_int(value):
+	try:
+		return int(value)
+	except (TypeError, ValueError):
+		return 0
+
+
 # get the contents of the dynamodb table for json object on S3
 def get_table_json(blogsource):
 	s3guids = set()
 	res = []
 
-	s3list = s3.list_objects_v2(Bucket = os.environ['s3bucket'])
-	s3files = [x['Key'] for x in s3list.get('Contents', [])]
-
-	if blogsource + '.json' in s3files:
+	try:
 		s3obj = s3.get_object(Bucket = os.environ['s3bucket'], Key = blogsource + '.json')
 		res = json.loads(s3obj['Body'].read())
-		s3guids = {item['guid'] for item in res}
-	else:
-		print('could not find ' + blogsource + '.json file on s3')
+		s3guids = {item['guid'] for item in res if isinstance(item, dict) and item.get('guid')}
+	except ClientError as error:
+		if error.response.get('Error', {}).get('Code') in ('NoSuchKey', '404', 'NotFound'):
+			print('could not find ' + blogsource + '.json file on s3')
+		else:
+			raise
 
 	# A missing export needs the complete table history, not just today's posts.
-	diff_ts = int(time.time()) - 86400 * int(days_to_retrieve) if res else 0
+	# If an existing export lagged behind DynamoDB after earlier feed failures,
+	# query back to its newest exported timestamp so exports self-heal.
+	if res:
+		window_start_ts = max(int(time.time()) - 86400 * int(days_to_retrieve), 0)
+		existing_max_ts = max((_safe_timest_int(item.get('timest')) for item in res if isinstance(item, dict)), default=0)
+		diff_ts = min(window_start_ts, max(existing_max_ts - 1, 0)) if existing_max_ts > 0 else 0
+	else:
+		diff_ts = 0
 
 	projection = 'blogsource, datestr, timest, title, author, description, link, guid'
 
@@ -429,12 +529,19 @@ def get_table_json(blogsource):
 			KeyConditionExpression = Key('visible').eq('y') & Key('timest').gt(diff_ts))
 
 	while True:
-		for a in blogs['Items']:
+		for a in blogs.get('Items', []):
 			if a['guid'] not in s3guids:
 				s3guids.add(a['guid'])
-				res.append({'timest': str(a['timest']), 'blogsource': a['blogsource'], 'title': a['title'],
-					'datestr': a['datestr'], 'guid': a['guid'], 'author': a['author'], 'link': a['link'],
-					'description': a['description'].strip()})
+				res.append({
+					'timest': str(a['timest']),
+					'blogsource': _text(a.get('blogsource')),
+					'title': _text(a.get('title')),
+					'datestr': _text(a.get('datestr')),
+					'guid': _text(a['guid']),
+					'author': _text(a.get('author')),
+					'link': _text(a.get('link')),
+					'description': _text(a.get('description')).strip(),
+				})
 
 		if 'LastEvaluatedKey' not in blogs:
 			break
@@ -453,14 +560,15 @@ def get_table_json(blogsource):
 def cp_s3(blogsource):
 
 	# put object to s3
-	s3.put_object(
-		Bucket = os.environ['s3bucket'],
-		Body = open('/tmp/' + blogsource + '.json', 'rb'), 
-		Key = blogsource + '.json', 
-		ACL = 'public-read',
-		CacheControl = 'public',
-		ContentType = 'application/json'
-	)
+	with open('/tmp/' + blogsource + '.json', 'rb') as body:
+		s3.put_object(
+			Bucket = os.environ['s3bucket'],
+			Body = body,
+			Key = blogsource + '.json',
+			ACL = 'public-read',
+			CacheControl = 'public',
+			ContentType = 'application/json'
+		)
 
 
 # update json objects on S3 for single page web apps
@@ -481,8 +589,8 @@ def update_json_s3(blog):
 # create a json file from blog content
 def make_json(content, blogsource):
 	fpath = '/tmp/' + blogsource + '.json'
-	filteredcontent = [blog for blog in content if blog['blogsource'] == blogsource or blogsource == 'all']
-	dumpfile = sorted(filteredcontent, key = lambda k: k['timest'], reverse = True)
+	filteredcontent = [blog for blog in content if blog.get('blogsource') == blogsource or blogsource == 'all']
+	dumpfile = sorted(filteredcontent, key = lambda k: _safe_timest_int(k.get('timest')), reverse = True)
 
 	with open(fpath, "w") as outfile:
 		json.dump(dumpfile, outfile)

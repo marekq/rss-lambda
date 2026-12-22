@@ -1,5 +1,6 @@
 #!/usr/bin/python
 
+from datetime import datetime, timezone
 import html
 import os
 
@@ -14,20 +15,37 @@ def _value(detail, key, fallback='unknown'):
 	return str(value) if value not in (None, '') else fallback
 
 
+def _format_timestamp(value, fallback='unknown'):
+	if value in (None, ''):
+		return fallback
+	if isinstance(value, (int, float)) and not isinstance(value, bool):
+		seconds = value / 1000.0 if abs(value) >= 1e11 else float(value)
+		return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+	if isinstance(value, str) and value.isdigit():
+		num = int(value)
+		seconds = num / 1000.0 if num >= 10**11 else float(num)
+		return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+	return str(value)
+
+
+def _clean_single_line(value):
+	return ' '.join(str(value).split())
+
+
 def handler(event, context):
 	detail = event.get('detail') or {}
-	status = _value(detail, 'status')
+	status = _clean_single_line(_value(detail, 'status'))
 	state_machine = _value(detail, 'stateMachineArn')
 	execution_arn = _value(detail, 'executionArn')
-	execution_name = _value(detail, 'name')
-	start = _value(detail, 'startDate', _value(event, 'time'))
-	stop = _value(detail, 'stopDate', _value(event, 'time'))
+	execution_name = _clean_single_line(_value(detail, 'name'))
+	start = _format_timestamp(detail.get('startDate'), _value(event, 'time'))
+	stop = _format_timestamp(detail.get('stopDate'), _value(event, 'time'))
 	error = _value(detail, 'error', 'none')
 	cause = _value(detail, 'cause', 'none')
 	# Keep alerts readable and bounded even when a service emits a long cause.
 	cause = cause[:4000]
 
-	subject = f'RSS workflow {status}: {execution_name}'
+	subject = f'RSS workflow {status}: {execution_name}'[:150]
 	body = (
 		'The RSS Step Functions workflow did not complete successfully.\n\n'
 		f'Status: {status}\n'
@@ -57,10 +75,10 @@ def handler(event, context):
 		Source=os.environ['fromemail'],
 		Destination={'ToAddresses': [os.environ['toemail']]},
 		Message={
-			'Subject': {'Data': subject},
+			'Subject': {'Data': subject, 'Charset': 'UTF-8'},
 			'Body': {
-				'Text': {'Data': body},
-				'Html': {'Data': html_body},
+				'Text': {'Data': body, 'Charset': 'UTF-8'},
+				'Html': {'Data': html_body, 'Charset': 'UTF-8'},
 			},
 		},
 	)

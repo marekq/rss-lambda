@@ -8,6 +8,10 @@ phases:
   pre_build:
     commands:
       - sam validate --template-file template.yaml --lint
+      - python3 -m venv /tmp/test-venv
+      - /tmp/test-venv/bin/pip install -q boto3 -r lambda-layer/requirements.txt
+      - /tmp/test-venv/bin/python -m unittest discover -s tests -v
+      - rm -rf /tmp/test-venv
   build:
     commands:
       - sam build --parallel --cached

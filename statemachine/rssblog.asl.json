@@ -13,6 +13,7 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
             "States.Timeout"
           ],
           "IntervalSeconds": 2,
@@ -50,6 +51,7 @@
                   "Lambda.ServiceException",
                   "Lambda.AWSLambdaException",
                   "Lambda.SdkClientException",
+                  "Lambda.TooManyRequestsException",
                   "States.Timeout"
                 ],
                 "IntervalSeconds": 2,
@@ -102,6 +104,7 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
             "States.Timeout"
           ],
           "IntervalSeconds": 2,
@@ -125,8 +128,9 @@
     },
     "Feed Failure": {
       "Type": "Fail",
+      "QueryLanguage": "JSONata",
       "Error": "FeedItemsFailed",
-      "Cause": "One or more RSS feeds failed after retries; all.json was refreshed for the feeds that completed."
+      "Cause": "{% ($failed := [$states.input.feedResults[status = 'failed']]; $summary := $join($map($failed, function($f) { $f.blogsource & ' (' & ($f.error.Error ? $f.error.Error : 'Error') & ': ' & $substring($string($f.error.Cause ? $f.error.Cause : ''), 0, 200) & ')' }), '; '); 'Failed feeds (' & $string($count($failed)) & '/' & $string($count($states.input.feedResults)) & '): ' & $substring($summary, 0, 2000) & '. all.json was refreshed for the feeds that completed.') %}"
     },
     "Run Completed": {
       "Type": "Succeed"

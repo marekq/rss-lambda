@@ -8,9 +8,9 @@
   "query" : {
     "expression" : "visible = :visible and timest > :timest",
     "expressionValues" : {
-      ":visible" : { "S" : "$context.arguments.visible" },
-      ":timest" : { "N": $context.arguments.timest }
+      ":visible" : $util.dynamodb.toDynamoDBJson($context.arguments.visible),
+      ":timest" : $util.dynamodb.toDynamoDBJson($context.arguments.timest)
     }
   },
-  "nextToken": #if( $context.args.nextToken ) "$context.args.nextToken" #else null #end
+  "nextToken": $util.toJson($util.defaultIfNull($context.args.nextToken, null))
 }

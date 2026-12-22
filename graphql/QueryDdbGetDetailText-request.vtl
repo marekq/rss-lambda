@@ -4,7 +4,7 @@
   "query" : {
     "expression" : "guid = :guid",
     "expressionValues" : {
-      ":guid" : {"S": "$context.arguments.guid"}
+      ":guid" : $util.dynamodb.toDynamoDBJson($context.arguments.guid)
     }
   }
 }
