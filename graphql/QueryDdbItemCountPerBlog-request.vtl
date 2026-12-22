@@ -6,7 +6,7 @@
   "query" : {
     "expression" : "blogsource = :bs and timest = :ts",
     "expressionValues" : {
-      ":bs" : { "S" : "$context.arguments.blogsource" },
+      ":bs" : $util.dynamodb.toDynamoDBJson($context.arguments.blogsource),
       ":ts" : { "N" : 0 }
     }
   }

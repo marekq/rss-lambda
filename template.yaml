@@ -417,7 +417,13 @@ Resources:
           "nextToken": $util.toJson($util.defaultIfNull($ctx.args.nextToken, null))
         }
       ResponseMappingTemplate: |
-        $util.toJson($context.result)
+        #if($ctx.error)
+          $util.error($ctx.error.message, $ctx.error.type)
+        #end
+        #foreach($item in $ctx.result.items)
+          $util.qr($item.put("description", $util.defaultIfNull($item.preview, "")))
+        #end
+        $util.toJson($ctx.result)
       ApiId: !GetAtt 'GraphQLApi.ApiId'
       FieldName: QueryDdbByBlogsourceAndTimest
 
@@ -439,11 +445,11 @@ Resources:
           "query" : {
             "expression" : "visible = :visible and timest > :timest",
             "expressionValues" : {
-              ":visible" : { "S" : "$context.arguments.visible" },
-              ":timest" : { "N": $context.arguments.timest }
+              ":visible" : $util.dynamodb.toDynamoDBJson($context.arguments.visible),
+              ":timest" : $util.dynamodb.toDynamoDBJson($context.arguments.timest)
             }
           },
-          "nextToken": #if( $context.args.nextToken ) "$context.args.nextToken" #else null #end
+          "nextToken": $util.toJson($util.defaultIfNull($context.args.nextToken, null))
         }
       ResponseMappingTemplate: |
         $util.toJson($context.result)
@@ -464,7 +470,7 @@ Resources:
           "query" : {
             "expression" : "guid = :guid",
             "expressionValues" : {
-              ":guid" : {"S": "$context.arguments.guid"}
+              ":guid" : $util.dynamodb.toDynamoDBJson($context.arguments.guid)
             }
           }
         }
@@ -489,7 +495,7 @@ Resources:
           "query" : {
             "expression" : "blogsource = :bs and timest = :ts",
             "expressionValues" : {
-              ":bs" : { "S" : "$context.arguments.blogsource" },
+              ":bs" : $util.dynamodb.toDynamoDBJson($context.arguments.blogsource),
               ":ts" : { "N" : 0 }
             }
           }
